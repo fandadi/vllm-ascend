@@ -1,8 +1,10 @@
-# SPDX-Identifier: Apache-2.0
+# SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM Ascend project
 
-import torch
+from types import SimpleNamespace
 
+import pytest
+import torch
 from vllm_ascend.distributed.eplb.tensor_ops import (
     EXPERT_REPLICA_ROUTING_TABLE_NUM_ROWS,
     build_expert_replica_routing_table,
@@ -12,6 +14,7 @@ from vllm_ascend.ops.fused_moe.eplb import (
     map_to_physical_for_ascend,
     record_expert_tokens,
 )
+from vllm_ascend.patch.platform.patch_fused_moe import _ascend_apply_eplb_mapping
 
 
 def _eplb_inputs():
@@ -95,3 +98,91 @@ def test_map_and_record_operator_counts():
     torch.testing.assert_close(expert_load, counts * 2)
     record_expert_tokens(counts, expert_load, torch.tensor(False), 1, 0)
     torch.testing.assert_close(expert_load, counts * 2)
+
+
+def _map_to_physical_with_out(
+    topk_ids: torch.Tensor,
+    expert_replica_routing_table: torch.Tensor,
+    out_dtype: torch.dtype | None = None,
+    out: torch.Tensor | None = None,
+) -> torch.Tensor:
+    """CPU stand-in for the registered op, accepting the out=/out_dtype= kwargs
+    that the buffer-reuse path passes."""
+    result = map_to_physical(topk_ids, expert_replica_routing_table)
+    if out is not None:
+        out.copy_(result.to(out.dtype))
+        return out
+    if out_dtype is not None and result.dtype != out_dtype:
+        return result.to(out_dtype)
+    return result
+
+
+def _make_eplb_router(routing_table: torch.Tensor) -> SimpleNamespace:
+    """Build a minimal router for _ascend_apply_eplb_mapping on CPU."""
+    return SimpleNamespace(
+        eplb_state=SimpleNamespace(
+            expert_replica_routing_table=routing_table,
+            allgather_expert_replica_routing_table=None,
+        ),
+        _validate_eplb_state=lambda: None,
+    )
+
+
+@pytest.fixture
+def cpu_eplb_router(monkeypatch):
+    """Patch the op and use_allgather_eplb so _ascend_apply_eplb_mapping runs on CPU."""
+    monkeypatch.setattr("vllm_ascend.patch.platform.patch_fused_moe.use_allgather_eplb", lambda: False)
+    monkeypatch.setattr(torch.ops.vllm, "ascend_eplb_map_to_physical", _map_to_physical_with_out)
+    routing_table = torch.tensor([[0, 3], [2, 1], [0, 3], [2, 1]], dtype=torch.int32)
+    return _make_eplb_router(routing_table)
+
+
+def test_ascend_apply_eplb_mapping_reuses_buffer_across_calls(cpu_eplb_router):
+    topk_ids = torch.tensor([[0, 1], [0, 1]], dtype=torch.int64)
+    out1 = _ascend_apply_eplb_mapping(cpu_eplb_router, topk_ids)
+    ptr1 = out1.data_ptr()
+    out2 = _ascend_apply_eplb_mapping(cpu_eplb_router, topk_ids)
+    ptr2 = out2.data_ptr()
+
+    assert ptr1 == ptr2, "buffer should be reused across calls with same shape/dtype"
+    assert cpu_eplb_router._eplb_mapped_ids_buffer is not None
+    torch.testing.assert_close(
+        out2,
+        torch.tensor([[0, 3], [2, 1]], dtype=torch.int64),
+    )
+
+
+def test_ascend_apply_eplb_mapping_reallocs_on_shape_change(cpu_eplb_router):
+    topk_ids_2 = torch.tensor([[0, 1], [0, 1]], dtype=torch.int64)
+    out1 = _ascend_apply_eplb_mapping(cpu_eplb_router, topk_ids_2)
+    ptr1 = out1.data_ptr()
+
+    topk_ids_3 = torch.tensor([[0, 1], [0, 1], [0, 1]], dtype=torch.int64)
+    out2 = _ascend_apply_eplb_mapping(cpu_eplb_router, topk_ids_3)
+    ptr2 = out2.data_ptr()
+
+    assert ptr1 != ptr2, "buffer should realloc on shape change"
+    assert tuple(out2.shape) == (3, 2)
+
+
+def test_ascend_apply_eplb_mapping_reallocs_on_dtype_change(cpu_eplb_router):
+    topk_ids_i64 = torch.tensor([[0, 1], [0, 1]], dtype=torch.int64)
+    out1 = _ascend_apply_eplb_mapping(cpu_eplb_router, topk_ids_i64)
+    assert out1.dtype == torch.int64
+
+    topk_ids_i32 = torch.tensor([[0, 1], [0, 1]], dtype=torch.int32)
+    out2 = _ascend_apply_eplb_mapping(cpu_eplb_router, topk_ids_i32)
+    assert out2.dtype == torch.int32
+
+
+def test_map_to_physical_for_ascend_without_out_backward_compat():
+    """Calling without out= still returns correct results (out=None path)."""
+    routing_table = torch.tensor([[0, 3], [2, 1], [0, 3], [2, 1]], dtype=torch.int32)
+    topk_ids = torch.tensor([[0, 1], [0, 1]], dtype=torch.int32)
+
+    physical_ids = map_to_physical_for_ascend(topk_ids, routing_table)
+
+    torch.testing.assert_close(
+        physical_ids,
+        torch.tensor([[0, 3], [2, 1]], dtype=torch.int32),
+    )

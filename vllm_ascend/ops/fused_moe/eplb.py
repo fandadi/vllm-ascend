@@ -2,8 +2,8 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM Ascend project
 
 import torch
-from vllm.utils.torch_utils import direct_register_custom_op
 
+from vllm.utils.torch_utils import direct_register_custom_op
 from vllm_ascend.device.hardware_profile import MoECommPolicy, get_current_hardware_profile
 from vllm_ascend.distributed.eplb.tensor_ops import EXPERT_REPLICA_ROUTING_TABLE_NUM_ROWS
 
@@ -71,12 +71,20 @@ def map_to_physical(
 def map_to_physical_for_ascend(
     topk_ids: torch.Tensor,
     expert_replica_routing_table: torch.Tensor,
+    out_dtype: torch.dtype | None = None,
+    out: torch.Tensor | None = None,
 ) -> torch.Tensor:
-    """Map logical IDs through the graph-stable Ascend routing table."""
+    """Map logical IDs through the graph-stable Ascend routing table.
+
+    When ``out`` is given, the result is written in-place into ``out`` and the
+    same tensor is returned; the caller must always use the return value.
+    ``out_dtype`` allocates a fresh output in that dtype when ``out`` is None,
+    fusing the separate indices dtype conversion into the triton kernel.
+    """
     if topk_ids.device.type != "cpu":
         from vllm_ascend.ops.triton.eplb import map_to_physical_triton
 
-        return map_to_physical_triton(topk_ids, expert_replica_routing_table)
+        return map_to_physical_triton(topk_ids, expert_replica_routing_table, out_dtype=out_dtype, out=out)
     return map_to_physical(topk_ids, expert_replica_routing_table)
 
 
@@ -113,7 +121,13 @@ def record_expert_tokens(
 def _map_to_physical_fake(
     topk_ids: torch.Tensor,
     expert_replica_routing_table: torch.Tensor,
+    out_dtype: torch.dtype | None = None,
+    out: torch.Tensor | None = None,
 ) -> torch.Tensor:
+    if out is not None:
+        return out
+    if out_dtype is not None:
+        return torch.empty(topk_ids.shape, dtype=out_dtype, device=topk_ids.device)
     return torch.empty_like(topk_ids)
 
 
@@ -130,7 +144,7 @@ def _record_expert_tokens_fake(
 direct_register_custom_op(
     op_name="ascend_eplb_map_to_physical",
     op_func=map_to_physical_for_ascend,
-    mutates_args=[],
+    mutates_args=["out"],
     fake_impl=_map_to_physical_fake,
     dispatch_key="PrivateUse1",
 )

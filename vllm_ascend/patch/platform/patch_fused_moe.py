@@ -34,11 +34,11 @@ from types import MethodType
 from typing import Any
 
 import torch
+
 import vllm.model_executor.layers.fused_moe as _fused_moe_pkg
 import vllm.model_executor.layers.fused_moe.layer as _fused_moe_layer
 from vllm.config import get_current_vllm_config
 from vllm.model_executor.layers.fused_moe.router.fused_moe_router import FusedMoERouter
-
 from vllm_ascend.ascend_config import get_ascend_config
 from vllm_ascend.distributed.eplb.eplb_state import AscendEplbLayerState
 from vllm_ascend.ops.fused_moe.eplb import use_allgather_eplb
@@ -83,9 +83,23 @@ def _ascend_apply_eplb_mapping(self, topk_ids: torch.Tensor) -> torch.Tensor:
         expert_replica_routing_table = eplb_state.allgather_expert_replica_routing_table
     if expert_replica_routing_table is None:
         raise RuntimeError("Ascend EPLB expert replica routing table is not initialized.")
+    # Reuse the persistent per-router output buffer: one allocation per
+    # router instead of one per layer per step, and a graph-stable address
+    # for capture. Reuse is safe because the mapped ids are fully consumed
+    # by dispatch/record within the same step before the next mapping runs.
+    out_buf = getattr(self, "_eplb_mapped_ids_buffer", None)
+    if (
+        out_buf is None
+        or out_buf.device != topk_ids.device
+        or out_buf.dtype != topk_ids.dtype
+        or out_buf.shape != topk_ids.shape
+    ):
+        out_buf = torch.empty_like(topk_ids)
+        self._eplb_mapped_ids_buffer = out_buf
     return torch.ops.vllm.ascend_eplb_map_to_physical(
         topk_ids,
         expert_replica_routing_table,
+        out=out_buf,
     )
 
 

@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM Ascend project
 
 import torch
+
 from vllm.triton_utils import tl, triton
 
 
@@ -62,12 +63,27 @@ def _record_expert_tokens_kernel(
 def map_to_physical_triton(
     topk_ids: torch.Tensor,
     expert_replica_routing_table: torch.Tensor,
+    out_dtype: torch.dtype | None = None,
+    out: torch.Tensor | None = None,
 ) -> torch.Tensor:
-    """Map logical IDs to physical IDs without collecting expert load."""
+    """Map logical IDs to physical IDs without collecting expert load.
+
+    When ``out`` is given, results are written into that preallocated buffer
+    (a persistent per-router buffer avoids a fresh allocation per layer per
+    step and keeps the address graph-stable for capture). When ``out_dtype``
+    is given without ``out``, a fresh output is allocated in that dtype,
+    avoiding the separate int64->int32 cast the router would otherwise run.
+    The kernel stores directly to the output pointer's dtype via ``tl.store``.
+    """
     if topk_ids.numel() == 0:
         return topk_ids
 
-    physical_ids = torch.empty_like(topk_ids)
+    if out is not None:
+        if out.shape != topk_ids.shape:
+            raise ValueError(f"out shape mismatch: {out.shape} vs {topk_ids.shape}")
+        physical_ids = out
+    else:
+        physical_ids = torch.empty(topk_ids.shape, dtype=out_dtype or topk_ids.dtype, device=topk_ids.device)
     numel = topk_ids.numel()
     grid = lambda meta: (triton.cdiv(numel, meta["BLOCK_SIZE"]),)
     _map_to_physical_kernel[grid](
