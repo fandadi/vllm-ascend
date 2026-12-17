@@ -314,7 +314,17 @@ def _map_inputs(rows, experts, dtype, with_hash=False):
         placement[expert, :count] = slots[offset : offset + count]
         offset += count
     table = build_expert_replica_routing_table(placement.npu(), counts.npu(), ep_rank=1)
-    kwargs = dict(x=logits, k=6, bias=bias, group_count=1, k_group=1, norm_type=2, renorm=0, routed_scaling_factor=1.5)
+    kwargs = dict(
+        x=logits,
+        k=6,
+        bias=bias,
+        group_count=1,
+        k_group=1,
+        norm_type=2,
+        renorm=0,
+        routed_scaling_factor=1.5,
+        out_flag=False,
+    )
     if with_hash:
         kwargs.update(
             input_ids=torch.arange(rows, device="npu").remainder(11),
@@ -330,6 +340,12 @@ def test_gating_map_matches_separate_ops(rows, experts, with_hash, dtype, execut
     kwargs, table, physical_experts = _map_inputs(rows, experts, dtype, with_hash)
     op = torch.ops._C_ascend.moe_gating_top_k_hash
     reference_weights, logical_ids, _ = op(**kwargs)
+    if with_hash:
+        # Requesting full scores forces the dense path, independent of the
+        # gather-first optimization and of subsequent physical ID mapping.
+        dense_weights, dense_ids, _ = op(**dict(kwargs, out_flag=True))
+        torch.testing.assert_close(logical_ids, dense_ids)
+        torch.testing.assert_close(reference_weights, dense_weights)
     logical_cpu = logical_ids.cpu().long()
     graph = None
     if execution_mode == "graph":

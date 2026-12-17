@@ -35,9 +35,9 @@ private:
     __aicore__ inline void ComputeX(bool useVisionBias);
     __aicore__ inline void CopuOutXNorm(int64_t row);
     __aicore__ inline void SelectTopKExpertIdx();
-    __aicore__ inline void SelectExpertIdxByHash(int64_t row);
-    __aicore__ inline bool IsImageRow(int64_t row);
-    __aicore__ inline void SelectTopKExpertScore();
+    __aicore__ inline void SelectExpertIdxByHash(U1 key);
+    __aicore__ inline bool IsImageRow(U1 tokenId);
+    __aicore__ inline void SelectTopKExpertScore(bool sparseHash);
     __aicore__ inline void CopyOut(int64_t row);
 
 private:
@@ -94,7 +94,7 @@ __aicore__ inline void MoeGatingTopKHashWithoutGroup<T, U1, U2>::CopyInBiasAndIn
     LocalTensor<int32_t> expertIdTensor = expertIdBuf_.Get<int32_t>();
     DataCopyExtParams dataCopyParams{1, static_cast<uint32_t>(expertCount_ * sizeof(T)), 0, 0, 0};
     DataCopyPadExtParams dataCopyPadParams{false, 0, 0, static_cast<T>(0)};
-    if (addBias_) {
+    if (addBias_ && !hashFlag_) {
         if constexpr (IsSameType<T, float>::value) {
             DataCopyPad(biasTensor, biasGm_, dataCopyParams, dataCopyPadParams);
             event_t eventIdMte2ToV = static_cast<event_t>(GetTPipePtr()->FetchEventID(HardEvent::MTE2_V));
@@ -197,6 +197,11 @@ __aicore__ inline void MoeGatingTopKHashWithoutGroup<T, U1, U2>::ComputeX(bool u
         Sqrt(xNormTensor, calcNormTmpTensor, expertCount_);
         PipeBarrier<PIPE_V>();
     }
+    // Hash rows use unbiased scores directly and never sort.
+    if (hashFlag_ && !useVisionBias) {
+        xInQueue_.FreeTensor(xInLocalTensor);
+        return;
+    }
     if (useVisionBias && addBiasVl_) {
         Add(xNormWithBiasTensor, xNormTensor, biasVlBuf_.Get<float>(), expertCount_);
     } else if (addBias_) {
@@ -219,14 +224,11 @@ __aicore__ inline void MoeGatingTopKHashWithoutGroup<T, U1, U2>::ComputeX(bool u
 }
 
 template <typename T, typename U1, typename U2>
-__aicore__ inline bool MoeGatingTopKHashWithoutGroup<T, U1, U2>::IsImageRow(int64_t row)
+__aicore__ inline bool MoeGatingTopKHashWithoutGroup<T, U1, U2>::IsImageRow(U1 tokenId)
 {
     if (!addBiasVl_) {
         return false;
     }
-    U1 tokenId = inputIdsGm_.GetValue(row);
-    // Draft/padding IDs follow token zero's routing, including sentinel ranges.
-    tokenId = tokenId == static_cast<U1>(-1) ? static_cast<U1>(0) : tokenId;
     return tokenId >= static_cast<U1>(tilingData_->imageSentinelLo) &&
            tokenId < static_cast<U1>(tilingData_->imageSentinelLo + tilingData_->imageSentinelCount);
 }
@@ -266,25 +268,54 @@ __aicore__ inline void MoeGatingTopKHashWithoutGroup<T, U1, U2>::SelectTopKExper
     uint64_t rsvdCnt = 0;    // 用于保存筛选后保留下来的元素个数
     uint8_t src1Pattern = 2; // 内置固定模式
     PipeBarrier<PIPE_V>();
-    GatherMask(topKExpertId, sortedScore.template ReinterpretCast<int32_t>(), src1Pattern, false,
+    // GatherMask emits whole repeats. Reuse the consumed sort input for the
+    // padded result, then copy only the aligned K IDs to the small buffers.
+    auto gathered = xNormWithBiasTensor.ReinterpretCast<int32_t>();
+    GatherMask(gathered, sortedScore.template ReinterpretCast<int32_t>(), src1Pattern, false,
                static_cast<uint32_t>(0), gatherMaskParams, rsvdCnt);
 
-    DataCopy(expertIdxOut, topKExpertId, expertCountAlign_);
+    PipeBarrier<PIPE_V>();
+    const int64_t count = Align(k_, sizeof(int32_t));
+    DataCopy(topKExpertId, gathered, count);
+    DataCopy(expertIdxOut, gathered, count);
     expertIdxOutQueue_.EnQue<int32_t>(expertIdxOut);
 }
 
 template <typename T, typename U1, typename U2>
-__aicore__ inline void MoeGatingTopKHashWithoutGroup<T, U1, U2>::SelectTopKExpertScore()
+__aicore__ inline void MoeGatingTopKHashWithoutGroup<T, U1, U2>::SelectTopKExpertScore(bool sparseHash)
 {
-    LocalTensor<float> xNormTensor = xNormBuf_.Get<float>();
     LocalTensor<float> yOutTensor = yOutQueue_.AllocTensor<float>();
-    LocalTensor<int32_t> topKExpertId = topKExpertIdBuf_.Get<int32_t>();
-    LocalTensor<int32_t> topKExpertIdWithByte = calcTmpBuf_.Get<int32_t>();
+    LocalTensor<int32_t> ids = topKExpertIdBuf_.Get<int32_t>();
+    LocalTensor<int32_t> offsets = calcTmpBuf_.Get<int32_t>();
     PipeBarrier<PIPE_V>();
-    Muls(topKExpertIdWithByte, topKExpertId, static_cast<int32_t>(sizeof(float)), k_);
+    Muls(offsets, ids, static_cast<int32_t>(sizeof(float)), k_);
     PipeBarrier<PIPE_V>();
-    Gather(yOutTensor, xNormTensor, topKExpertIdWithByte.template ReinterpretCast<uint32_t>(), static_cast<uint32_t>(0),
-           k_);
+    if (sparseHash) {
+        // Only pointwise activations commute with gather. Keep FP32 math and
+        // the original K order, including duplicate experts.
+        auto x = xInQueue_.DeQue<float>();
+        if constexpr (!IsSameType<T, float>::value) {
+            Cast(x, x[expertCountAlign_].ReinterpretCast<T>(), RoundMode::CAST_NONE, expertCount_);
+            PipeBarrier<PIPE_V>();
+        }
+        auto selected = xNormBuf_.Get<float>();
+        Gather(selected, x, offsets.ReinterpretCast<uint32_t>(), static_cast<uint32_t>(0), k_);
+        PipeBarrier<PIPE_V>();
+        xInQueue_.FreeTensor(x);
+        if (tilingData_->normType == NORM_TYPE_SIGMOID) {
+            Sigmoid(yOutTensor, selected, calcTmpBuf_.Get<uint8_t>(), k_);
+        } else {
+            Exp(selected, selected, k_);
+            PipeBarrier<PIPE_V>();
+            Adds(selected, selected, 1.0f, k_);
+            PipeBarrier<PIPE_V>();
+            Ln(selected, selected, k_);
+            PipeBarrier<PIPE_V>();
+            Sqrt(yOutTensor, selected, k_);
+        }
+    } else {
+        Gather(yOutTensor, xNormBuf_.Get<float>(), offsets.ReinterpretCast<uint32_t>(), static_cast<uint32_t>(0), k_);
+    }
 
     // Sigmoid/sqrtsoftplus always normalize selected scores; softmax requires renorm=1.
     if (tilingData_->normType == NORM_TYPE_SIGMOID || tilingData_->normType == NORM_TYPE_SOFTPLUS ||
@@ -330,13 +361,11 @@ __aicore__ inline void MoeGatingTopKHashWithoutGroup<T, U1, U2>::CopyOut(int64_t
 }
 
 template <typename T, typename U1, typename U2>
-__aicore__ inline void MoeGatingTopKHashWithoutGroup<T, U1, U2>::SelectExpertIdxByHash(int64_t row)
+__aicore__ inline void MoeGatingTopKHashWithoutGroup<T, U1, U2>::SelectExpertIdxByHash(U1 key)
 {
     LocalTensor<int32_t> expertIdxOut = expertIdxOutQueue_.AllocTensor<int32_t>();
     LocalTensor<U2> hashExpertId = topKExpertIdBuf_.Get<U2>();
     LocalTensor<int32_t> hashExpertIdInt32 = hashExpertId.template ReinterpretCast<int32_t>();
-    U1 key = inputIdsGm_.GetValue(row);
-    key = key == static_cast<U1>(-1) ? static_cast<U1>(0) : key;
     SetWaitFlag<HardEvent::S_MTE2>(HardEvent::S_MTE2);
     DataCopyExtParams dataCopyParams{1, static_cast<uint32_t>(k_ * sizeof(U2)), 0, 0, 0};
     DataCopyPadExtParams dataCopyPadParams{false, 0, 0, static_cast<U2>(0)};
@@ -410,21 +439,33 @@ __aicore__ inline void MoeGatingTopKHashWithoutGroup<T, U1, U2>::Init(GM_ADDR x,
 template <typename T, typename U1, typename U2>
 __aicore__ inline void MoeGatingTopKHashWithoutGroup<T, U1, U2>::Process()
 {
-    CopyInBiasAndInitExpertId();
+    if (!hashFlag_ || addBiasVl_) {
+        CopyInBiasAndInitExpertId();
+    }
+    const bool canGatherFirst = !outFlag_ && tilingData_->normType != NORM_TYPE_SOFTMAX;
     for (int64_t row = 0; row < curCoreRowCount_; row++) {
-        int64_t globalRow = row + perCoreRowCount_ * blockIdx_;
-        bool useVisionBias = IsImageRow(globalRow);
         CopyInX(row);
-        ComputeX(useVisionBias);
-        if (outFlag_) {
-            CopuOutXNorm(row);
+        U1 key = 0;
+        if (hashFlag_ || addBiasVl_) {
+            key = inputIdsGm_.GetValue(row + perCoreRowCount_ * blockIdx_);
+            // Draft/padding IDs follow token zero, including sentinel ranges.
+            key = key == static_cast<U1>(-1) ? static_cast<U1>(0) : key;
         }
-        if (hashFlag_ && !useVisionBias) {
-          SelectExpertIdxByHash(globalRow);
+        const bool useVisionBias = IsImageRow(key);
+        const bool useHash = hashFlag_ && !useVisionBias;
+        const bool sparseHash = useHash && canGatherFirst;
+        if (!sparseHash) {
+            ComputeX(useVisionBias);
+            if (outFlag_) {
+                CopuOutXNorm(row);
+            }
+        }
+        if (useHash) {
+            SelectExpertIdxByHash(key);
         } else {
-          SelectTopKExpertIdx();
+            SelectTopKExpertIdx();
         }
-        SelectTopKExpertScore();
+        SelectTopKExpertScore(sparseHash);
         CopyOut(row);
     }
 }

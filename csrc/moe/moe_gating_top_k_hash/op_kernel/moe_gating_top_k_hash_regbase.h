@@ -67,6 +67,7 @@ namespace MoeGatingTopKHashRegbaseNS
         __aicore__ inline void FinalSortAfterKGroup();
         __aicore__ inline void SelectTopKExpertScore();
         __aicore__ inline void TopKCompute();
+        template <bool GatherLogits = false>
         __aicore__ inline void HashCompute(int64_t row);
         __aicore__ inline void CopyOut(int64_t progress);
 
@@ -84,6 +85,7 @@ namespace MoeGatingTopKHashRegbaseNS
                                                              LocalTensor<int32_t> expertIdxTensor, LocalTensor<T> yTensor, uint32_t k,
                                                              float eps, float routedScalingFactor, int32_t expertIdxPad,
                                                              int32_t perGroupExpertCountAlign);
+        template <bool GatherLogits = false>
         __aicore__ inline void HashGatherWithSmallKAlignE(LocalTensor<float> xSigmoidTensor,
                                                           LocalTensor<int32_t> expertIdxTensor, LocalTensor<T> yTensor, uint32_t k,
                                                           float eps, float routedScalingFactor);
@@ -768,6 +770,7 @@ namespace MoeGatingTopKHashRegbaseNS
     }
 
     template <typename T, typename  U1, typename U2>
+    template <bool GatherLogits>
     __aicore__ inline void
     MoeGatingTopKHashRegbase<T, U1, U2>::HashGatherWithSmallKAlignE(LocalTensor<float> xSigmoidTensor,
                                                         LocalTensor<int32_t> expertIdxTensor, LocalTensor<T> yTensor, uint32_t k,
@@ -805,6 +808,12 @@ namespace MoeGatingTopKHashRegbaseNS
                 MicroAPI::MaskReg preg0 = MicroAPI::UpdateMask<uint32_t>(k);
                 MicroAPI::DataCopy(vreg1, expertIdxAddr);
                 MicroAPI::DataCopyGather(vreg2, inputAddr, vreg1, preg0);
+                if constexpr (GatherLogits) {
+                    MicroAPI::Exp(vreg3, vreg2, preg0);
+                    MicroAPI::Adds(vreg4, vreg3, 1.0f, preg0);
+                    MicroAPI::Ln(vreg3, vreg4, preg0);
+                    MicroAPI::Sqrt(vreg2, vreg3, preg0);
+                }
                 MicroAPI::ReduceSum(vreg3, vreg2, preg0);
                 MicroAPI::Adds(vreg3, vreg3, eps, preg0);
                 MicroAPI::Duplicate(vreg4, vreg3, preg0);
@@ -885,6 +894,7 @@ namespace MoeGatingTopKHashRegbaseNS
     }
 
     template <typename T, typename  U1, typename U2>
+    template <bool GatherLogits>
     __aicore__ inline void MoeGatingTopKHashRegbase<T, U1, U2>::HashCompute(int64_t row)
     {
         LocalTensor<int32_t> expertIdxTensor = expertIdxOutQueue_.AllocTensor<int32_t>();
@@ -909,21 +919,26 @@ namespace MoeGatingTopKHashRegbaseNS
 
         LocalTensor<float> xSigmoidTensor = xSigmoidBuf_.Get<float>();
         LocalTensor<T> yTensor = yOutQueue_.AllocTensor<T>();
-        LocalTensor<int32_t> sortedInGroupTensorCast = sortedInGroupTensor.template ReinterpretCast<int32_t>();
+        if constexpr (GatherLogits) {
+            xSigmoidTensor = xInQueue_.DeQue<float>();
+        }
         int32_t expertIdxPad = perGroupExpertCountAlign_ - perGroupExpertCount_;
         // 当前只支持k小于64场景
         if (k_ <= VL_FLOAT_SIZE)
         {
-            if (expertIdxPad != 0)
+            if (!GatherLogits && expertIdxPad != 0)
             {
                 HashGatherWithSmallKNotAlignE(xSigmoidTensor, expertIdxTensor, yTensor, k_, eps_,
                                               routedScalingFactor_, expertIdxPad, perGroupExpertCountAlign_);
             }
             else
             {
-                HashGatherWithSmallKAlignE(xSigmoidTensor, expertIdxTensor, yTensor, k_, eps_,
+                HashGatherWithSmallKAlignE<GatherLogits>(xSigmoidTensor, expertIdxTensor, yTensor, k_, eps_,
                                            routedScalingFactor_);
             }
+        }
+        if constexpr (GatherLogits) {
+            xInQueue_.FreeTensor(xSigmoidTensor);
         }
         yOutQueue_.EnQue(yTensor);
         expertIdxOutQueue_.EnQue<int32_t>(expertIdxTensor);
@@ -1698,6 +1713,20 @@ namespace MoeGatingTopKHashRegbaseNS
     template <typename T, typename  U1, typename U2>
     __aicore__ inline void MoeGatingTopKHashRegbase<T, U1, U2>::Process()
     {
+        // Single-group hash routing already fixes the K indices. Gather raw
+        // FP32 logits before sqrt(softplus) and keep all K scores in registers.
+        if constexpr (IsSameType<T, float>::value) {
+            if (hashFlag_ && !hasBiasVl_ && groupCount_ == 1 && kGroup_ == 1 &&
+                tilingData_->normType == 2 && tilingData_->outFlag == 0 && k_ <= VL_FLOAT_SIZE) {
+                const int64_t firstRow = tilingData_->perCoreRowCount * blockIdx_;
+                for (int64_t row = 0; row < curCoreRowCount_; ++row) {
+                    CopyInX(row);
+                    HashCompute<true>(firstRow + row);
+                    CopyOut(row);
+                }
+                return;
+            }
+        }
         CopyInBias();
         CopyInVisionBias();
         if (CanBatchSoftmax()) {
