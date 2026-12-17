@@ -113,3 +113,30 @@ def test_v41_vision_bias_and_image_sentinel(
         rtol=tolerance,
         atol=tolerance,
     )
+
+
+@pytest.mark.parametrize("dtype", [torch.float32, torch.float16, torch.bfloat16])
+def test_hash_gather_matches_dense(dtype: torch.dtype):
+    rows, experts, top_k, vocab_size = 33, 513, 6, 11
+    generator = torch.Generator().manual_seed(42)
+    logits = torch.randn(rows, experts, generator=generator).to(dtype).npu()
+    bias = (torch.randn(experts, generator=generator) * 0.1).to(dtype).npu()
+    tid2eid = torch.stack([torch.randperm(experts, generator=generator)[:top_k] for _ in range(vocab_size)])
+    kwargs = dict(
+        x=logits,
+        k=top_k,
+        bias=bias,
+        input_ids=torch.arange(rows, device="npu").remainder(vocab_size),
+        tid2eid=tid2eid.int().npu(),
+        group_count=1,
+        k_group=1,
+        norm_type=2,
+        renorm=0,
+        routed_scaling_factor=1.5,
+    )
+    op = torch.ops._C_ascend.moe_gating_top_k_hash
+    weights, ids, _ = op(**kwargs, out_flag=False)
+    # Requesting full scores forces the dense path.
+    dense_weights, dense_ids, _ = op(**kwargs, out_flag=True)
+    torch.testing.assert_close(ids, dense_ids)
+    torch.testing.assert_close(weights, dense_weights)
