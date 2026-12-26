@@ -7,6 +7,7 @@ from unittest.mock import MagicMock
 import pytest
 import torch
 
+from tests.ut.ops.test_eplb_utils import map_to_physical_with_out as _map_to_physical_with_out
 from vllm_ascend import ascend_forward_context as afc
 from vllm_ascend.device.hardware import AscendDeviceType
 from vllm_ascend.device.hardware_profile import get_hardware_profile
@@ -39,7 +40,7 @@ def test_allgather_routes_execute_and_count_each_token_once(monkeypatch, tp_size
         "get_forward_context",
         lambda: SimpleNamespace(additional_kwargs={"moe_comm_type": afc.MoECommType.ALLGATHER}),
     )
-    monkeypatch.setattr(torch.ops.vllm, "ascend_eplb_map_to_physical", map_to_physical)
+    monkeypatch.setattr(torch.ops.vllm, "ascend_eplb_map_to_physical", _map_to_physical_with_out)
     # Default initial layout: four owners, eight logical experts, four replicas.
     # Expert 1's copies live on ranks 0 and 3, so rank-dependent choices
     # disagree on whether either owner should execute the same token.
@@ -147,7 +148,7 @@ def test_other_paths_keep_rank_dependent_mapping(monkeypatch, device, comm):
         "vllm_ascend.ops.fused_moe.eplb.get_current_hardware_profile", lambda: get_hardware_profile(device)
     )
     monkeypatch.setattr(afc, "get_forward_context", lambda: SimpleNamespace(additional_kwargs={"moe_comm_type": comm}))
-    monkeypatch.setattr(torch.ops.vllm, "ascend_eplb_map_to_physical", map_to_physical)
+    monkeypatch.setattr(torch.ops.vllm, "ascend_eplb_map_to_physical", _map_to_physical_with_out)
     ranked = torch.full((1024, 2), 3, dtype=torch.int32)
     router = SimpleNamespace(
         _validate_eplb_state=lambda: None,
